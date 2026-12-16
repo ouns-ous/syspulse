@@ -1,0 +1,25 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+.env
+.venv
+env/
+venv/
+
+# Test & coverage caches
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Local reports & runtime files
+*.log
+syspulse-report.*
+
+# IDE & OS files
+.vscode/
+.idea/
+*.DS_Store
+Thumbs.db

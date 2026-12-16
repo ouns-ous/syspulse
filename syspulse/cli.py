@@ -1,0 +1,228 @@
+"""Command-line interface for SysPulse."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from dataclasses import asdict
+from pathlib import Path
+from typing import Sequence
+
+from rich.console import Console
+from rich.live import Live
+
+from . import __version__
+from .analyzer import evaluate_health
+from .collectors import (
+    collect_cpu_snapshot,
+    collect_disks,
+    collect_listening_ports,
+    collect_memory_snapshot,
+    collect_network_interfaces,
+    collect_system_report,
+    collect_top_processes,
+    scan_disk_hogs,
+)
+from .models import HealthThresholds
+from .reporter import (
+    build_live_dashboard,
+    render_disks,
+    render_doctor,
+    render_hogs,
+    render_network,
+    render_ports,
+    render_processes,
+    render_status,
+    report_to_json,
+    report_to_markdown,
+)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Create the top-level CLI parser and subcommands."""
+    parser = argparse.ArgumentParser(
+        prog="syspulse",
+        description="SysPulse — System health, process, port, disk, and network diagnostic utility.",
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+
+    subparsers = parser.add_subparsers(dest="command")
+
+    # status
+    p_status = subparsers.add_parser("status", help="Show host, CPU, memory, disk, and health summary.")
+    p_status.add_argument("--json", action="store_true", help="Output JSON instead of Rich tables.")
+
+    # top
+    p_top = subparsers.add_parser("top", help="List top processes by memory, CPU, or PID.")
+    p_top.add_argument("--limit", type=int, default=15, help="Number of processes to display (default: 15).")
+    p_top.add_argument("--sort", choices=("memory", "cpu", "pid"), default="memory", help="Sort order.")
+    p_top.add_argument("--filter", dest="name_filter", default=None, help="Filter processes by substring.")
+    p_top.add_argument("--json", action="store_true", help="Output JSON.")
+
+    # ports
+    p_ports = subparsers.add_parser("ports", help="Show active listening TCP/UDP ports and owning processes.")
+    p_ports.add_argument("--port", type=int, default=None, help="Filter by specific port number.")
+    p_ports.add_argument("--json", action="store_true", help="Output JSON.")
+
+    # disk
+    p_disk = subparsers.add_parser("disk", help="Show mounted disk partitions and utilization.")
+    p_disk.add_argument("--all", action="store_true", help="Include pseudo/virtual filesystems.")
+    p_disk.add_argument("--json", action="store_true", help="Output JSON.")
+
+    # hogs
+    p_hogs = subparsers.add_parser("hogs", help="Find the largest files or subdirectories under a path.")
+    p_hogs.add_argument("path", nargs="?", default=".", help="Directory path to scan (default: current dir).")
+    p_hogs.add_argument("--mode", choices=("files", "dirs"), default="files", help="Scan files or immediate folders.")
+    p_hogs.add_argument("--top", type=int, default=15, help="Number of entries to show (default: 15).")
+    p_hogs.add_argument("--min-mb", type=float, default=1.0, help="Minimum size in MB (default: 1.0).")
+    p_hogs.add_argument("--json", action="store_true", help="Output JSON.")
+
+    # net
+    p_net = subparsers.add_parser("net", help="Show network interfaces, IPv4 addresses, and I/O counters.")
+    p_net.add_argument("--json", action="store_true", help="Output JSON.")
+
+    # doctor
+    p_doc = subparsers.add_parser("doctor", help="Run threshold-based health checks (exit 0=ok, 1=warn, 2=crit).")
+    p_doc.add_argument("--cpu-warn", type=float, default=80.0, help="CPU warning threshold %%.")
+    p_doc.add_argument("--cpu-crit", type=float, default=95.0, help="CPU critical threshold %%.")
+    p_doc.add_argument("--mem-warn", type=float, default=80.0, help="RAM warning threshold %%.")
+    p_doc.add_argument("--mem-crit", type=float, default=95.0, help="RAM critical threshold %%.")
+    p_doc.add_argument("--disk-warn", type=float, default=85.0, help="Disk warning threshold %%.")
+    p_doc.add_argument("--disk-crit", type=float, default=95.0, help="Disk critical threshold %%.")
+    p_doc.add_argument("--proc-mem-mb", type=float, default=1500.0, help="Single process RSS warning (MB).")
+    p_doc.add_argument("--json", action="store_true", help="Output JSON.")
+
+    # watch
+    p_watch = subparsers.add_parser("watch", help="Launch live auto-refreshing terminal dashboard.")
+    p_watch.add_argument("--interval", type=float, default=1.5, help="Refresh interval in seconds (default: 1.5).")
+    p_watch.add_argument("--iterations", type=int, default=0, help="Stop after N refreshes (0 = run until Ctrl+C).")
+
+    # report
+    p_rep = subparsers.add_parser("report", help="Export a full system diagnostic report (JSON or Markdown).")
+    p_rep.add_argument("--format", choices=("json", "md", "markdown"), default="markdown", help="Output format.")
+    p_rep.add_argument("--output", "-o", default=None, help="Write report to file instead of stdout.")
+    p_rep.add_argument("--top", type=int, default=15, help="Number of top processes in report.")
+
+    return parser
+
+
+def _print_json(payload: object) -> None:
+    print(json.dumps(payload, indent=2))
+
+
+def main(argv: Sequence[str] | None = None, console: Console | None = None) -> int:
+    """CLI entrypoint returning process exit code."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    cmd = args.command or "status"
+    out = console or Console()
+
+    if cmd == "status":
+        report = collect_system_report()
+        if getattr(args, "json", False):
+            print(report_to_json(report))
+        else:
+            render_status(report, out)
+        return 0
+
+    if cmd == "top":
+        procs = collect_top_processes(limit=args.limit, sort_by=args.sort, name_filter=args.name_filter)
+        if args.json:
+            _print_json([asdict(p) for p in procs])
+        else:
+            render_processes(procs, out, sort_by=args.sort)
+        return 0
+
+    if cmd == "ports":
+        ports = collect_listening_ports(port_filter=args.port)
+        if args.json:
+            _print_json([asdict(p) for p in ports])
+        else:
+            render_ports(ports, out)
+        return 0
+
+    if cmd == "disk":
+        disks = collect_disks(include_all=args.all)
+        if args.json:
+            _print_json([asdict(d) for d in disks])
+        else:
+            render_disks(disks, out)
+        return 0
+
+    if cmd == "hogs":
+        min_bytes = int(max(0.0, args.min_mb) * 1024 * 1024)
+        try:
+            items = scan_disk_hogs(args.path, top_n=args.top, min_size_bytes=min_bytes, mode=args.mode)
+        except FileNotFoundError as exc:
+            out.print(f"[bold red]Error:[/bold red] {exc}")
+            return 2
+        if args.json:
+            _print_json([asdict(i) for i in items])
+        else:
+            render_hogs(items, str(Path(args.path).expanduser().resolve()), out)
+        return 0
+
+    if cmd == "net":
+        interfaces = collect_network_interfaces()
+        if args.json:
+            _print_json([asdict(i) for i in interfaces])
+        else:
+            render_network(interfaces, out)
+        return 0
+
+    if cmd == "doctor":
+        thresholds = HealthThresholds(
+            cpu_warn=args.cpu_warn,
+            cpu_crit=max(args.cpu_crit, args.cpu_warn),
+            mem_warn=args.mem_warn,
+            mem_crit=max(args.mem_crit, args.mem_warn),
+            disk_warn=args.disk_warn,
+            disk_crit=max(args.disk_crit, args.disk_warn),
+            proc_mem_warn_mb=args.proc_mem_mb,
+        )
+        cpu = collect_cpu_snapshot(interval=0.2)
+        mem = collect_memory_snapshot()
+        disks = collect_disks()
+        procs = collect_top_processes(limit=25, sort_by="memory", sample_interval=0.1)
+        findings, overall = evaluate_health(cpu=cpu, memory=mem, disks=disks, processes=procs, thresholds=thresholds)
+        if args.json:
+            _print_json({"overall_status": overall, "findings": [asdict(f) for f in findings]})
+        else:
+            render_doctor(findings, overall, out)
+        return 0 if overall == "ok" else (1 if overall == "warning" else 2)
+
+    if cmd == "watch":
+        interval = max(0.3, float(args.interval))
+        iterations = max(0, int(args.iterations))
+        count = 0
+        try:
+            with Live(build_live_dashboard(collect_system_report(cpu_interval=0.1)), console=out, refresh_per_second=2) as live:
+                while True:
+                    count += 1
+                    if iterations and count >= iterations:
+                        break
+                    time.sleep(interval)
+                    live.update(build_live_dashboard(collect_system_report(cpu_interval=0.1)))
+        except KeyboardInterrupt:
+            pass
+        return 0
+
+    if cmd == "report":
+        report = collect_system_report(top_n=args.top)
+        content = report_to_json(report) if args.format == "json" else report_to_markdown(report)
+        if args.output:
+            target = Path(args.output)
+            target.write_text(content, encoding="utf-8")
+            out.print(f"[green]Report written to[/green] {target.resolve()}")
+        else:
+            print(content)
+        return 0
+
+    parser.print_help()
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
