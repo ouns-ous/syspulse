@@ -1,6 +1,6 @@
 # SysPulse
 
-**SysPulse** is a cross-platform **System Utilities** CLI and live terminal monitor for inspecting host health, CPU & memory pressure, top processes, active listening TCP/UDP ports, mounted disk usage, large directory/file hogs, and network interface I/O. It also includes a threshold-driven health doctor and JSON/Markdown diagnostic report exporter.
+**SysPulse** is a cross-platform **System Utilities** CLI and live terminal monitor for inspecting host health, CPU & memory pressure, top processes, active listening TCP/UDP ports, mounted disk usage, large directory/file hogs, live disk/network I/O throughput, deep process inspection, baseline snapshot diffing, and network interface I/O. It also includes a threshold-driven health doctor and JSON/Markdown/HTML diagnostic report exporters.
 
 ---
 
@@ -11,9 +11,12 @@
 - **Listening Port Inspector (`ports`)**: Map active TCP/UDP listening sockets to owning PIDs and process names (with `--port` filtering).
 - **Disk & Hog Scanner (`disk`, `hogs`)**: View mounted partitions or safely scan any directory tree (without following symlinks) to pinpoint the largest files or subdirectories.
 - **Network Diagnostics (`net`)**: Inspect link state, IPv4 addresses, link speed, RX/TX byte counters, and packet errors per interface.
-- **Health Doctor (`doctor`)**: Evaluate CPU, RAM, swap, disk, zombie process, and per-process RSS thresholds; returns CI/automation-friendly exit codes (`0` = OK, `1` = Warning, `2` = Critical).
+- **Live I/O Throughput (`io`)**: Sample real-time disk read/write MB/s & IOPS and per-interface network RX/TX bandwidth over a configurable window.
+- **Deep Process Inspector (`inspect`)**: Inspect any PID or process name substring for executable path, command line, working directory, parent/child processes, open file counts, and active socket counts.
+- **Baseline Snapshot Diff (`diff`)**: Compare two saved SysPulse JSON reports (or compare a saved baseline directly against the live system with `--live`) to track CPU/RAM drift, disk growth, opened/closed ports, process RSS changes, and network traffic deltas.
+- **Health Doctor (`doctor`)**: Evaluate CPU, RAM, swap, disk, network interface errors, zombie process, and per-process RSS thresholds; returns CI/automation-friendly exit codes (`0` = OK, `1` = Warning, `2` = Critical).
 - **Live Terminal Dashboard (`watch`)**: Auto-refreshing multi-pane Rich terminal UI.
-- **Report Export (`report`)**: Export complete system snapshots as formatted **JSON** or **Markdown**.
+- **Report Export (`report`)**: Export complete system snapshots as formatted **JSON**, **Markdown**, or a self-contained dark-mode **HTML** dashboard.
 
 ---
 
@@ -56,15 +59,27 @@ python main.py net
 # Threshold health check
 python main.py doctor --cpu-warn 75 --mem-warn 80 --disk-warn 85
 
+# Live disk & network throughput sampling
+python main.py io --interval 1.0
+
+# Deep inspect a running process by PID or name
+python main.py inspect python
+
+# Compare a saved JSON baseline against live state or a second snapshot
+python main.py report --format json -o baseline.json
+python main.py diff baseline.json --live
+python main.py diff baseline.json later.json --format markdown
+
 # Live auto-refreshing dashboard
 python main.py watch --interval 1.5
 
-# Export a Markdown or JSON diagnostic report
+# Export a Markdown, HTML, or JSON diagnostic report
 python main.py report --format markdown -o diagnostic-report.md
+python main.py report --format html -o diagnostic-report.html
 python main.py report --format json -o diagnostic-report.json
 ```
 
-All inspection subcommands (`status`, `top`, `ports`, `disk`, `hogs`, `net`, `doctor`) also support `--json` for scripting and automation.
+All inspection subcommands (`status`, `top`, `ports`, `disk`, `hogs`, `net`, `io`, `inspect`, `diff`, `doctor`) also support `--json` for scripting and automation.
 
 ---
 

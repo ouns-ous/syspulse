@@ -129,6 +129,120 @@ class HealthThresholds:
     disk_warn: float = 85.0
     disk_crit: float = 95.0
     proc_mem_warn_mb: float = 1500.0
+    net_err_warn: int = 50
+
+
+@dataclass(frozen=True)
+class DiskIoRate:
+    """Measured disk I/O throughput over a sampling window."""
+
+    read_bytes_per_sec: float
+    write_bytes_per_sec: float
+    read_count_per_sec: float
+    write_count_per_sec: float
+
+
+@dataclass(frozen=True)
+class NetIoRate:
+    """Measured per-interface network throughput over a sampling window."""
+
+    name: str
+    rx_bytes_per_sec: float
+    tx_bytes_per_sec: float
+    rx_packets_per_sec: float
+    tx_packets_per_sec: float
+
+
+@dataclass(frozen=True)
+class IoSnapshot:
+    """Combined disk and network throughput rates."""
+
+    interval_seconds: float
+    disk: DiskIoRate | None
+    network: list[NetIoRate]
+
+
+@dataclass(frozen=True)
+class ChildProcessSummary:
+    """Lightweight summary of a child process."""
+
+    pid: int
+    name: str
+    status: str
+
+
+@dataclass(frozen=True)
+class ProcessDetail:
+    """Deep inspection snapshot for a single process."""
+
+    pid: int
+    ppid: int | None
+    parent_name: str
+    name: str
+    status: str
+    username: str
+    exe: str
+    cmdline: list[str]
+    cwd: str
+    create_time_iso: str
+    cpu_percent: float
+    memory_percent: float
+    memory_rss_bytes: int
+    memory_vms_bytes: int
+    num_threads: int
+    open_files_count: int | None
+    connections_count: int | None
+    children: list[ChildProcessSummary] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class DiskDelta:
+    """Disk usage change between two diagnostic reports."""
+
+    mountpoint: str
+    used_delta_bytes: int
+    free_delta_bytes: int
+    percent_delta: float
+
+
+@dataclass(frozen=True)
+class ProcessDelta:
+    """Memory and CPU change for a process present in both snapshots."""
+
+    pid: int
+    name: str
+    rss_delta_bytes: int
+    cpu_delta: float
+
+
+@dataclass(frozen=True)
+class NetDelta:
+    """Network traffic and error change per interface."""
+
+    name: str
+    rx_delta_bytes: int
+    tx_delta_bytes: int
+    err_delta: int
+
+
+@dataclass(frozen=True)
+class ReportDiff:
+    """Structured comparison between two SysPulse JSON reports."""
+
+    before_iso: str
+    after_iso: str
+    hostname: str
+    cpu_delta_percent: float
+    mem_delta_percent: float
+    mem_used_delta_bytes: int
+    swap_delta_percent: float
+    disk_deltas: list[DiskDelta]
+    opened_ports: list[dict[str, Any]]
+    closed_ports: list[dict[str, Any]]
+    process_deltas: list[ProcessDelta]
+    new_processes: list[dict[str, Any]]
+    exited_processes: list[dict[str, Any]]
+    network_deltas: list[NetDelta]
 
 
 @dataclass(frozen=True)

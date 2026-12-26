@@ -1,5 +1,6 @@
 """Unit tests for syspulse.collectors."""
 
+import os
 from pathlib import Path
 
 import pytest
@@ -8,8 +9,10 @@ from syspulse.collectors import (
     collect_cpu_snapshot,
     collect_disks,
     collect_host_info,
+    collect_io_rates,
     collect_memory_snapshot,
     collect_network_interfaces,
+    collect_process_detail,
     collect_system_report,
     collect_top_processes,
     scan_disk_hogs,
@@ -85,3 +88,21 @@ def test_collect_memory_snapshot_handles_swap_runtime_error(monkeypatch) -> None
     assert mem.swap_total_bytes == 0
     assert mem.swap_used_bytes == 0
     assert mem.swap_percent == 0.0
+
+
+def test_collect_io_rates_and_process_detail() -> None:
+    io_snap = collect_io_rates(interval=0.1)
+    assert io_snap.interval_seconds >= 0.05
+    assert isinstance(io_snap.network, list)
+    if io_snap.disk is not None:
+        assert io_snap.disk.read_bytes_per_sec >= 0.0
+        assert io_snap.disk.write_bytes_per_sec >= 0.0
+
+    detail = collect_process_detail(os.getpid(), sample_interval=0.02)
+    assert detail.pid == os.getpid()
+    assert detail.name
+    assert detail.memory_rss_bytes > 0
+    assert detail.num_threads >= 1
+
+    with pytest.raises(LookupError):
+        collect_process_detail(99999999)

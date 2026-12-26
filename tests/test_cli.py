@@ -1,6 +1,7 @@
 """Integration tests for syspulse.cli."""
 
 import json
+import os
 from pathlib import Path
 
 from rich.console import Console
@@ -77,3 +78,37 @@ def test_cli_watch_bounded_iterations() -> None:
     console = Console(record=True, width=120)
     rc = main(["watch", "--interval", "0.3", "--iterations", "1"], console=console)
     assert rc == 0
+
+
+def test_cli_io_inspect_diff_and_html_report(tmp_path: Path, capsys) -> None:
+    assert main(["io", "--interval", "0.1", "--json"]) == 0
+    io_payload = json.loads(capsys.readouterr().out)
+    assert "interval_seconds" in io_payload
+    assert "network" in io_payload
+
+    assert main(["inspect", str(os.getpid()), "--json"]) == 0
+    proc_payload = json.loads(capsys.readouterr().out)
+    assert proc_payload["pid"] == os.getpid()
+
+    console = Console(record=True, width=120)
+    assert main(["inspect", "99999999"], console=console) == 2
+
+    baseline = tmp_path / "baseline.json"
+    later = tmp_path / "later.json"
+    assert main(["report", "--format", "json", "--top", "3", "-o", str(baseline)], console=console) == 0
+    assert main(["report", "--format", "json", "--top", "3", "-o", str(later)], console=console) == 0
+    capsys.readouterr()
+
+    assert main(["diff", str(baseline), str(later), "--json"]) == 0
+    diff_payload = json.loads(capsys.readouterr().out)
+    assert "cpu_delta_percent" in diff_payload
+    assert "disk_deltas" in diff_payload
+
+    assert main(["diff", str(baseline), "--live", "--format", "markdown"]) == 0
+    diff_md = capsys.readouterr().out
+    assert "# SysPulse Baseline Diff" in diff_md
+
+    out_html = tmp_path / "diag.html"
+    assert main(["report", "--format", "html", "--top", "3", "--output", str(out_html)], console=console) == 0
+    assert out_html.exists()
+    assert "<!DOCTYPE html>" in out_html.read_text(encoding="utf-8")

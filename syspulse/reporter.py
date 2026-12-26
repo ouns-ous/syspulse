@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import json
 from typing import Iterable
 
@@ -15,10 +16,13 @@ from rich.text import Text
 from .models import (
     DiskPartition,
     HealthFinding,
+    IoSnapshot,
     LargeItem,
     ListeningPort,
     NetworkInterfaceStats,
+    ProcessDetail,
     ProcessInfo,
+    ReportDiff,
     SystemReport,
 )
 
@@ -380,3 +384,341 @@ def report_to_markdown(report: SystemReport) -> str:
 
     lines.append("")
     return "\n".join(lines)
+
+
+def format_signed_bytes(num_bytes: int) -> str:
+    """Format signed byte deltas with leading + or -."""
+    if num_bytes == 0:
+        return "0 B"
+    sign = "+" if num_bytes > 0 else "-"
+    return f"{sign}{format_bytes(abs(num_bytes))}"
+
+
+def format_rate(bytes_per_sec: float) -> str:
+    """Format throughput in bytes/sec into IEC rate strings."""
+    return f"{format_bytes(int(round(max(0.0, bytes_per_sec))))}/s"
+
+
+def render_io_rates(io_snap: IoSnapshot, console: Console) -> None:
+    """Render disk and network live I/O throughput tables."""
+    if io_snap.disk is not None:
+        d = io_snap.disk
+        disk_table = Table(
+            title=f"Disk I/O Throughput ({io_snap.interval_seconds:.2f}s sample)",
+            box=box.SIMPLE_HEAVY,
+            expand=True,
+        )
+        disk_table.add_column("Read Speed", justify="right", style="cyan")
+        disk_table.add_column("Write Speed", justify="right", style="yellow")
+        disk_table.add_column("Read IOPS", justify="right")
+        disk_table.add_column("Write IOPS", justify="right")
+        disk_table.add_row(
+            format_rate(d.read_bytes_per_sec),
+            format_rate(d.write_bytes_per_sec),
+            f"{d.read_count_per_sec:.1f}/s",
+            f"{d.write_count_per_sec:.1f}/s",
+        )
+        console.print(disk_table)
+    else:
+        console.print("[yellow]Disk I/O counters are unavailable on this host.[/yellow]")
+
+    net_table = Table(
+        title=f"Network Throughput ({io_snap.interval_seconds:.2f}s sample)",
+        box=box.SIMPLE_HEAVY,
+        expand=True,
+    )
+    net_table.add_column("Interface", style="bold")
+    net_table.add_column("RX Rate", justify="right", style="green")
+    net_table.add_column("TX Rate", justify="right", style="magenta")
+    net_table.add_column("RX pkt/s", justify="right", style="dim")
+    net_table.add_column("TX pkt/s", justify="right", style="dim")
+
+    for iface in io_snap.network:
+        net_table.add_row(
+            iface.name,
+            format_rate(iface.rx_bytes_per_sec),
+            format_rate(iface.tx_bytes_per_sec),
+            f"{iface.rx_packets_per_sec:.1f}",
+            f"{iface.tx_packets_per_sec:.1f}",
+        )
+    console.print(net_table)
+
+
+def render_process_detail(detail: ProcessDetail, console: Console) -> None:
+    """Render deep process inspection panel and child table."""
+    grid = Table.grid(expand=True, padding=(0, 2))
+    grid.add_column(style="bold cyan", width=16)
+    grid.add_column()
+
+    grid.add_row("Process", f"{detail.name} (PID {detail.pid}, status: {detail.status})")
+    grid.add_row("Parent", f"{detail.parent_name} (PPID {detail.ppid})" if detail.ppid else "-")
+    grid.add_row("User", detail.username)
+    grid.add_row("Started (UTC)", detail.create_time_iso)
+    grid.add_row("CPU / Threads", f"{detail.cpu_percent:.1f}% across {detail.num_threads} threads")
+    grid.add_row(
+        "Memory",
+        f"{detail.memory_percent:.2f}% | RSS {format_bytes(detail.memory_rss_bytes)} | VMS {format_bytes(detail.memory_vms_bytes)}",
+    )
+    grid.add_row("Executable", detail.exe)
+    grid.add_row("Working Dir", detail.cwd)
+    grid.add_row("Command Line", " ".join(detail.cmdline) if detail.cmdline else "-")
+    grid.add_row(
+        "Handles / Net",
+        f"Open files: {detail.open_files_count if detail.open_files_count is not None else 'N/A'} | "
+        f"Sockets: {detail.connections_count if detail.connections_count is not None else 'N/A'}",
+    )
+
+    console.print(Panel(grid, title=f"Process Inspector — PID {detail.pid}", border_style="cyan", box=box.ROUNDED))
+
+    if detail.children:
+        child_table = Table(title=f"Child Processes ({len(detail.children)})", box=box.SIMPLE_HEAVY, expand=True)
+        child_table.add_column("PID", justify="right", style="cyan")
+        child_table.add_column("Name", style="bold")
+        child_table.add_column("Status", style="dim")
+        for child in detail.children:
+            child_table.add_row(str(child.pid), child.name, child.status)
+        console.print(child_table)
+
+
+def _signed_float(value: float, suffix: str = "%") -> str:
+    sign = "+" if value > 0 else ""
+    return f"{sign}{value:.1f}{suffix}"
+
+
+def render_diff(diff: ReportDiff, console: Console) -> None:
+    """Render a Rich comparison summary between two SysPulse reports."""
+    grid = Table.grid(expand=True, padding=(0, 2))
+    grid.add_column(style="bold cyan", width=18)
+    grid.add_column()
+    grid.add_row("Host", diff.hostname)
+    grid.add_row("Window", f"{diff.before_iso}  ->  {diff.after_iso}")
+    grid.add_row("CPU Delta", _signed_float(diff.cpu_delta_percent))
+    grid.add_row(
+        "Memory Delta",
+        f"{_signed_float(diff.mem_delta_percent)} ({format_signed_bytes(diff.mem_used_delta_bytes)})",
+    )
+    grid.add_row("Swap Delta", _signed_float(diff.swap_delta_percent))
+    console.print(Panel(grid, title="SysPulse Baseline Diff", border_style="magenta", box=box.ROUNDED))
+
+    if diff.disk_deltas:
+        disk_table = Table(title="Disk Changes", box=box.SIMPLE_HEAVY, expand=True)
+        disk_table.add_column("Mount", style="bold")
+        disk_table.add_column("Used Delta", justify="right")
+        disk_table.add_column("Free Delta", justify="right")
+        disk_table.add_column("Usage Delta", justify="right")
+        for d in diff.disk_deltas:
+            disk_table.add_row(
+                d.mountpoint,
+                format_signed_bytes(d.used_delta_bytes),
+                format_signed_bytes(d.free_delta_bytes),
+                _signed_float(d.percent_delta),
+            )
+        console.print(disk_table)
+
+    if diff.opened_ports or diff.closed_ports:
+        port_table = Table(title="Listening Port Changes", box=box.SIMPLE_HEAVY, expand=True)
+        port_table.add_column("Change", width=8)
+        port_table.add_column("Proto", style="cyan")
+        port_table.add_column("Address")
+        port_table.add_column("Port", justify="right")
+        port_table.add_column("Process")
+        for p in diff.opened_ports:
+            port_table.add_row(
+                Text("OPENED", style="bold green"),
+                str(p.get("protocol", "")),
+                str(p.get("local_addr", "")),
+                str(p.get("port", "")),
+                str(p.get("process_name", "-")),
+            )
+        for p in diff.closed_ports:
+            port_table.add_row(
+                Text("CLOSED", style="bold red"),
+                str(p.get("protocol", "")),
+                str(p.get("local_addr", "")),
+                str(p.get("port", "")),
+                str(p.get("process_name", "-")),
+            )
+        console.print(port_table)
+
+    if diff.process_deltas:
+        proc_table = Table(title="Process Footprint Deltas", box=box.SIMPLE_HEAVY, expand=True)
+        proc_table.add_column("PID", justify="right", style="cyan")
+        proc_table.add_column("Name", style="bold")
+        proc_table.add_column("RSS Delta", justify="right")
+        proc_table.add_column("CPU Delta", justify="right")
+        for p in diff.process_deltas[:12]:
+            proc_table.add_row(
+                str(p.pid),
+                p.name,
+                format_signed_bytes(p.rss_delta_bytes),
+                _signed_float(p.cpu_delta),
+            )
+        console.print(proc_table)
+
+    if diff.network_deltas:
+        net_table = Table(title="Network Traffic Deltas", box=box.SIMPLE_HEAVY, expand=True)
+        net_table.add_column("Interface", style="bold")
+        net_table.add_column("RX Delta", justify="right", style="green")
+        net_table.add_column("TX Delta", justify="right", style="magenta")
+        net_table.add_column("Error Delta", justify="right")
+        for n in diff.network_deltas:
+            net_table.add_row(
+                n.name,
+                format_signed_bytes(n.rx_delta_bytes),
+                format_signed_bytes(n.tx_delta_bytes),
+                f"{n.err_delta:+d}" if n.err_delta else "0",
+            )
+        console.print(net_table)
+
+
+def diff_to_markdown(diff: ReportDiff) -> str:
+    """Render a ReportDiff as a Markdown summary."""
+    lines = [
+        f"# SysPulse Baseline Diff — `{diff.hostname}`",
+        "",
+        f"- **Before (UTC):** {diff.before_iso}",
+        f"- **After (UTC):** {diff.after_iso}",
+        f"- **CPU Delta:** {_signed_float(diff.cpu_delta_percent)}",
+        f"- **Memory Delta:** {_signed_float(diff.mem_delta_percent)} ({format_signed_bytes(diff.mem_used_delta_bytes)})",
+        f"- **Swap Delta:** {_signed_float(diff.swap_delta_percent)}",
+        "",
+        "## Disk Deltas",
+        "",
+        "| Mount | Used Delta | Free Delta | Usage Delta |",
+        "| --- | ---: | ---: | ---: |",
+    ]
+    for d in diff.disk_deltas:
+        lines.append(
+            f"| `{d.mountpoint}` | {format_signed_bytes(d.used_delta_bytes)} | "
+            f"{format_signed_bytes(d.free_delta_bytes)} | {_signed_float(d.percent_delta)} |"
+        )
+
+    lines.extend(["", "## Listening Port Changes", ""])
+    if not diff.opened_ports and not diff.closed_ports:
+        lines.append("- No listening port changes detected.")
+    else:
+        for p in diff.opened_ports:
+            lines.append(
+                f"- **OPENED** `{p.get('protocol')}` `{p.get('local_addr')}:{p.get('port')}` (`{p.get('process_name', '-')}`)"
+            )
+        for p in diff.closed_ports:
+            lines.append(
+                f"- **CLOSED** `{p.get('protocol')}` `{p.get('local_addr')}:{p.get('port')}` (`{p.get('process_name', '-')}`)"
+            )
+    lines.append("")
+    return "\n".join(lines)
+
+
+def report_to_html(report: SystemReport) -> str:
+    """Render a SystemReport into a self-contained dark-mode HTML diagnostic report."""
+    esc = html.escape
+    host = report.host
+    cpu = report.cpu
+    mem = report.memory
+
+    badge_colors = {
+        "ok": "#22c55e",
+        "warning": "#f59e0b",
+        "critical": "#ef4444",
+    }
+    status_color = badge_colors.get(report.overall_status, "#94a3b8")
+
+    def _bar_html(pct: float) -> str:
+        clamped = max(0.0, min(100.0, pct))
+        fill_color = "#ef4444" if clamped >= 90 else ("#f59e0b" if clamped >= 75 else "#38bdf8")
+        return (
+            f'<div class="bar-wrap"><div class="bar-fill" style="width:{clamped:.1f}%;background:{fill_color};"></div></div>'
+            f'<span class="mono">{clamped:.1f}%</span>'
+        )
+
+    findings_rows = "\n".join(
+        f"<tr><td><span class='pill pill-{esc(f.severity)}'>{esc(f.severity.upper())}</span></td>"
+        f"<td>{esc(f.category)}</td><td>{esc(f.message)}</td><td>{esc(f.recommendation)}</td></tr>"
+        for f in report.findings
+    )
+
+    disk_rows = "\n".join(
+        f"<tr><td class='mono'>{esc(d.mountpoint)}</td><td class='mono'>{esc(d.device)}</td><td>{esc(d.fstype)}</td>"
+        f"<td class='num'>{esc(format_bytes(d.used_bytes))}</td><td class='num'>{esc(format_bytes(d.free_bytes))}</td>"
+        f"<td class='num'>{esc(format_bytes(d.total_bytes))}</td><td>{_bar_html(d.percent)}</td></tr>"
+        for d in report.disks
+    )
+
+    proc_rows = "\n".join(
+        f"<tr><td class='num mono'>{p.pid}</td><td>{esc(p.name)}</td><td>{esc(p.status)}</td>"
+        f"<td class='num'>{p.cpu_percent:.1f}%</td><td class='num'>{p.memory_percent:.2f}%</td>"
+        f"<td class='num'>{esc(format_bytes(p.memory_rss_bytes))}</td><td class='num'>{p.num_threads}</td></tr>"
+        for p in report.top_processes
+    )
+
+    port_rows = "\n".join(
+        f"<tr><td>{esc(lp.protocol)}</td><td class='mono'>{esc(lp.local_addr)}</td><td class='num mono'>{lp.port}</td>"
+        f"<td class='num mono'>{lp.pid if lp.pid is not None else '-'}</td><td>{esc(lp.process_name)}</td></tr>"
+        for lp in report.listening_ports[:40]
+    )
+
+    net_rows = "\n".join(
+        f"<tr><td>{esc(n.name)}</td><td>{'UP' if n.is_up else 'DOWN'}</td>"
+        f"<td class='mono'>{esc(', '.join(n.ipv4_addresses) or '-')}</td>"
+        f"<td class='num'>{esc(format_bytes(n.bytes_recv))}</td><td class='num'>{esc(format_bytes(n.bytes_sent))}</td>"
+        f"<td class='num'>{n.errin + n.errout}</td></tr>"
+        for n in report.network_interfaces
+    )
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SysPulse Diagnostic Report — {esc(host.hostname)}</title>
+<style>
+  :root {{ color-scheme: dark; --bg:#0b1120; --card:#111827; --border:#1f2937; --text:#e5e7eb; --muted:#9ca3af; --accent:#38bdf8; }}
+  body {{ margin:0; padding:28px; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--text); line-height:1.5; }}
+  .container {{ max-width:1180px; margin:0 auto; }}
+  .header {{ display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:16px; margin-bottom:24px; }}
+  h1 {{ margin:0; font-size:1.65rem; }}
+  .meta {{ color:var(--muted); font-size:0.9rem; }}
+  .status-badge {{ padding:6px 14px; border-radius:999px; font-weight:700; font-size:0.85rem; background:{status_color}22; color:{status_color}; border:1px solid {status_color}; }}
+  .cards {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(240px,1fr)); gap:16px; margin-bottom:24px; }}
+  .card {{ background:var(--card); border:1px solid var(--border); border-radius:12px; padding:16px; }}
+  .card h2 {{ margin:0 0 8px 0; font-size:0.85rem; text-transform:uppercase; letter-spacing:.05em; color:var(--muted); }}
+  .big {{ font-size:1.45rem; font-weight:700; margin-bottom:8px; }}
+  .bar-wrap {{ display:inline-block; width:110px; height:8px; background:#1f2937; border-radius:999px; overflow:hidden; vertical-align:middle; margin-right:8px; }}
+  .bar-fill {{ height:100%; border-radius:999px; }}
+  section {{ background:var(--card); border:1px solid var(--border); border-radius:12px; padding:18px; margin-bottom:20px; overflow-x:auto; }}
+  section h3 {{ margin:0 0 12px 0; font-size:1.05rem; color:var(--accent); }}
+  table {{ width:100%; border-collapse:collapse; font-size:0.9rem; }}
+  th, td {{ text-align:left; padding:8px 10px; border-bottom:1px solid var(--border); }}
+  th {{ color:var(--muted); font-weight:600; }}
+  .num {{ text-align:right; }}
+  .mono {{ font-family:ui-monospace,SFMono-Regular,Consolas,monospace; }}
+  .pill {{ padding:2px 8px; border-radius:6px; font-size:0.75rem; font-weight:700; }}
+  .pill-ok {{ background:#22c55e22; color:#4ade80; }}
+  .pill-warning {{ background:#f59e0b22; color:#fbbf24; }}
+  .pill-critical {{ background:#ef444422; color:#f87171; }}
+</style>
+</head>
+<body>
+<div class="container">
+  <div class="header">
+    <div>
+      <h1>SysPulse Diagnostic Report &mdash; {esc(host.hostname)}</h1>
+      <div class="meta">{esc(host.os_name)} {esc(host.os_release)} ({esc(host.machine)}) &bull; Python {esc(host.python_version)} &bull; Uptime {esc(format_uptime(host.uptime_seconds))} &bull; Generated {esc(report.generated_at_iso)}</div>
+    </div>
+    <div class="status-badge">STATUS: {esc(report.overall_status.upper())}</div>
+  </div>
+  <div class="cards">
+    <div class="card"><h2>CPU</h2><div class="big">{cpu.total_percent:.1f}%</div>{_bar_html(cpu.total_percent)}<div class="meta">{cpu.physical_cores}P / {cpu.logical_cores}L cores</div></div>
+    <div class="card"><h2>Memory</h2><div class="big">{mem.percent:.1f}%</div>{_bar_html(mem.percent)}<div class="meta">{esc(format_bytes(mem.used_bytes))} / {esc(format_bytes(mem.total_bytes))}</div></div>
+    <div class="card"><h2>Swap</h2><div class="big">{mem.swap_percent:.1f}%</div>{_bar_html(mem.swap_percent)}<div class="meta">{esc(format_bytes(mem.swap_used_bytes))} / {esc(format_bytes(mem.swap_total_bytes))}</div></div>
+    <div class="card"><h2>Listening Ports</h2><div class="big">{len(report.listening_ports)}</div><div class="meta">{len(report.disks)} disk(s) &bull; {len(report.network_interfaces)} interface(s)</div></div>
+  </div>
+  <section><h3>Health Findings</h3><table><thead><tr><th>Severity</th><th>Category</th><th>Finding</th><th>Recommendation</th></tr></thead><tbody>{findings_rows}</tbody></table></section>
+  <section><h3>Disk Partitions</h3><table><thead><tr><th>Mount</th><th>Device</th><th>FS</th><th class="num">Used</th><th class="num">Free</th><th class="num">Total</th><th>Usage</th></tr></thead><tbody>{disk_rows}</tbody></table></section>
+  <section><h3>Top Processes</h3><table><thead><tr><th class="num">PID</th><th>Name</th><th>Status</th><th class="num">CPU %</th><th class="num">MEM %</th><th class="num">RSS</th><th class="num">Threads</th></tr></thead><tbody>{proc_rows}</tbody></table></section>
+  <section><h3>Listening Ports</h3><table><thead><tr><th>Proto</th><th>Address</th><th class="num">Port</th><th class="num">PID</th><th>Process</th></tr></thead><tbody>{port_rows}</tbody></table></section>
+  <section><h3>Network Interfaces</h3><table><thead><tr><th>Interface</th><th>State</th><th>IPv4</th><th class="num">RX</th><th class="num">TX</th><th class="num">Errors</th></tr></thead><tbody>{net_rows}</tbody></table></section>
+</div>
+</body>
+</html>
+"""

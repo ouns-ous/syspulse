@@ -1,6 +1,6 @@
 [project]
 name = "syspulse"
-version = "1.0.0"
+version = "1.1.0"
 description = "Cross-platform system health, process, listening-port, disk hog, and network diagnostic CLI & live monitor"
 readme = "README.md"
 requires-python = ">=3.10"

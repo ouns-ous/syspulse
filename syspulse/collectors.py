@@ -14,14 +14,19 @@ import psutil
 from .analyzer import evaluate_health
 from .models import (
     BatterySnapshot,
+    ChildProcessSummary,
     CpuSnapshot,
+    DiskIoRate,
     DiskPartition,
     HealthThresholds,
     HostInfo,
+    IoSnapshot,
     LargeItem,
     ListeningPort,
     MemorySnapshot,
+    NetIoRate,
     NetworkInterfaceStats,
+    ProcessDetail,
     ProcessInfo,
     SystemReport,
 )
@@ -374,6 +379,163 @@ def scan_disk_hogs(
     return items[: max(1, top_n)]
 
 
+def collect_io_rates(interval: float = 0.5) -> IoSnapshot:
+    """Sample disk and per-interface network I/O throughput over a time window."""
+    sample_secs = max(0.1, float(interval))
+
+    try:
+        disk_before = psutil.disk_io_counters()
+    except (RuntimeError, OSError):
+        disk_before = None
+    try:
+        net_before = psutil.net_io_counters(pernic=True)
+    except (RuntimeError, OSError):
+        net_before = {}
+
+    t0 = time.monotonic()
+    time.sleep(sample_secs)
+    elapsed = max(0.05, time.monotonic() - t0)
+
+    try:
+        disk_after = psutil.disk_io_counters()
+    except (RuntimeError, OSError):
+        disk_after = None
+    try:
+        net_after = psutil.net_io_counters(pernic=True)
+    except (RuntimeError, OSError):
+        net_after = {}
+
+    disk_rate: DiskIoRate | None = None
+    if disk_before is not None and disk_after is not None:
+        disk_rate = DiskIoRate(
+            read_bytes_per_sec=round(max(0, disk_after.read_bytes - disk_before.read_bytes) / elapsed, 1),
+            write_bytes_per_sec=round(max(0, disk_after.write_bytes - disk_before.write_bytes) / elapsed, 1),
+            read_count_per_sec=round(max(0, disk_after.read_count - disk_before.read_count) / elapsed, 1),
+            write_count_per_sec=round(max(0, disk_after.write_count - disk_before.write_count) / elapsed, 1),
+        )
+
+    net_rates: list[NetIoRate] = []
+    for name, after in net_after.items():
+        before = net_before.get(name)
+        if before is None:
+            continue
+        net_rates.append(
+            NetIoRate(
+                name=name,
+                rx_bytes_per_sec=round(max(0, after.bytes_recv - before.bytes_recv) / elapsed, 1),
+                tx_bytes_per_sec=round(max(0, after.bytes_sent - before.bytes_sent) / elapsed, 1),
+                rx_packets_per_sec=round(max(0, after.packets_recv - before.packets_recv) / elapsed, 1),
+                tx_packets_per_sec=round(max(0, after.packets_sent - before.packets_sent) / elapsed, 1),
+            )
+        )
+    net_rates.sort(key=lambda r: -(r.rx_bytes_per_sec + r.tx_bytes_per_sec))
+
+    return IoSnapshot(interval_seconds=round(elapsed, 2), disk=disk_rate, network=net_rates)
+
+
+def _resolve_process(target: int | str) -> psutil.Process:
+    """Resolve a PID or process name substring to a psutil.Process instance."""
+    if isinstance(target, int) or (isinstance(target, str) and target.isdigit()):
+        pid = int(target)
+        try:
+            return psutil.Process(pid)
+        except psutil.NoSuchProcess as exc:
+            raise LookupError(f"No process found with PID {pid}.") from exc
+
+    query = str(target).strip().lower()
+    if not query:
+        raise LookupError("Process target cannot be empty.")
+
+    matches: list[psutil.Process] = []
+    for proc in psutil.process_iter(["pid", "name"]):
+        try:
+            name = (proc.info.get("name") or "").lower()
+            if name == query:
+                return proc
+            if query in name:
+                matches.append(proc)
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            continue
+
+    if not matches:
+        raise LookupError(f"No running process matching '{target}'.")
+    return matches[0]
+
+
+def collect_process_detail(target: int | str, sample_interval: float = 0.1) -> ProcessDetail:
+    """Collect detailed runtime metadata, resource footprint, and children for a process."""
+    proc = _resolve_process(target)
+    try:
+        proc.cpu_percent(interval=None)
+        if sample_interval > 0:
+            time.sleep(sample_interval)
+
+        with proc.oneshot():
+            name = proc.name() or "<unknown>"
+            status = proc.status()
+            cpu_pct = round(float(proc.cpu_percent(interval=None)), 1)
+            mem_pct = round(float(proc.memory_percent()), 2)
+            mem_info = proc.memory_info()
+            num_threads = int(proc.num_threads())
+            create_ts = proc.create_time()
+            ppid: int | None = proc.ppid()
+    except (psutil.NoSuchProcess, psutil.ZombieProcess) as exc:
+        raise LookupError(f"Process '{target}' exited before inspection completed.") from exc
+    except psutil.AccessDenied as exc:
+        raise PermissionError(f"Access denied inspecting process '{target}'.") from exc
+
+    def _safe(fn, default):
+        try:
+            return fn()
+        except (psutil.AccessDenied, psutil.NoSuchProcess, psutil.ZombieProcess, OSError):
+            return default
+
+    parent_name = "-"
+    if ppid:
+        parent_name = _safe(lambda: psutil.Process(ppid).name(), "<unknown>")
+
+    username = _safe(proc.username, "-") or "-"
+    exe = _safe(proc.exe, "-") or "-"
+    cmdline = _safe(proc.cmdline, []) or []
+    cwd = _safe(proc.cwd, "-") or "-"
+    open_files = _safe(lambda: len(proc.open_files()), None)
+    connections = _safe(lambda: len(proc.net_connections(kind="inet")), None)
+
+    children_summaries: list[ChildProcessSummary] = []
+    for child in _safe(lambda: proc.children(recursive=False), []):
+        try:
+            children_summaries.append(
+                ChildProcessSummary(
+                    pid=child.pid,
+                    name=child.name() or "<unknown>",
+                    status=child.status(),
+                )
+            )
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            continue
+
+    return ProcessDetail(
+        pid=proc.pid,
+        ppid=ppid,
+        parent_name=parent_name,
+        name=name,
+        status=status,
+        username=username,
+        exe=exe,
+        cmdline=cmdline,
+        cwd=cwd,
+        create_time_iso=_utc_iso(create_ts),
+        cpu_percent=cpu_pct,
+        memory_percent=mem_pct,
+        memory_rss_bytes=int(mem_info.rss),
+        memory_vms_bytes=int(mem_info.vms),
+        num_threads=num_threads,
+        open_files_count=open_files,
+        connections_count=connections,
+        children=children_summaries,
+    )
+
+
 def collect_system_report(
     top_n: int = 10,
     thresholds: HealthThresholds | None = None,
@@ -394,6 +556,7 @@ def collect_system_report(
         disks=disks,
         processes=top_procs,
         thresholds=thresholds or HealthThresholds(),
+        network_interfaces=net,
     )
     return SystemReport(
         generated_at_iso=_utc_iso(),
