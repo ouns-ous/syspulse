@@ -12,16 +12,21 @@ from rich.layout import Layout
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
+from rich.tree import Tree
 
 from .models import (
+    ConnectionReport,
     DiskPartition,
+    EnvAudit,
     HealthFinding,
     IoSnapshot,
     LargeItem,
     ListeningPort,
     NetworkInterfaceStats,
+    ProbeResult,
     ProcessDetail,
     ProcessInfo,
+    ProcessTreeNode,
     ReportDiff,
     SystemReport,
 )
@@ -722,3 +727,147 @@ def report_to_html(report: SystemReport) -> str:
 </body>
 </html>
 """
+
+
+def render_process_tree(nodes: list[ProcessTreeNode], console: Console) -> None:
+    """Render hierarchical process tree with Rich Tree."""
+    if not nodes:
+        console.print("[yellow]No matching processes found.[/yellow]")
+        return
+
+    def _node_label(node: ProcessTreeNode) -> Text:
+        label = Text()
+        label.append(f"{node.name}", style="bold white")
+        label.append(f" (PID {node.pid})", style="cyan")
+        label.append(f" [{node.status}]", style="dim")
+        rss_style = "bold yellow" if node.memory_rss_bytes >= 256 * 1024 * 1024 else "green"
+        label.append(f"  RSS {format_bytes(node.memory_rss_bytes)}", style=rss_style)
+        if node.cpu_percent > 0:
+            label.append(f"  CPU {node.cpu_percent:.1f}%", style="magenta")
+        return label
+
+    def _attach(branch: Tree, node: ProcessTreeNode) -> None:
+        child_branch = branch.add(_node_label(node))
+        for child in node.children:
+            _attach(child_branch, child)
+
+    tree = Tree("[bold cyan]Process Hierarchy[/bold cyan]")
+    for root_node in nodes:
+        _attach(tree, root_node)
+    console.print(tree)
+
+
+def render_connections(conn_report: ConnectionReport, console: Console) -> None:
+    """Render socket state summary and active network connections table."""
+    summary_parts = [f"{state}: {count}" for state, count in conn_report.state_counts.items()]
+    summary_line = " | ".join(summary_parts) if summary_parts else "No active connections"
+    console.print(
+        Panel(
+            f"[bold]Matched Sockets:[/bold] {conn_report.total_count}  ([dim]{summary_line}[/dim])",
+            title="Active Network Connections",
+            border_style="cyan",
+            box=box.ROUNDED,
+        )
+    )
+
+    table = Table(box=box.SIMPLE_HEAVY, expand=True)
+    table.add_column("Proto", style="cyan", width=6)
+    table.add_column("Local Endpoint", style="bold")
+    table.add_column("Remote Endpoint")
+    table.add_column("State", width=13)
+    table.add_column("PID", justify="right", width=8)
+    table.add_column("Process", style="green")
+
+    state_colors = {
+        "ESTABLISHED": "bold green",
+        "CLOSE_WAIT": "bold yellow",
+        "TIME_WAIT": "dim",
+        "LISTEN": "cyan",
+    }
+
+    for c in conn_report.connections:
+        local_ep = f"{c.local_addr}:{c.local_port}"
+        remote_ep = f"{c.remote_addr}:{c.remote_port}" if c.remote_port is not None else "-"
+        st_text = Text(c.status, style=state_colors.get(c.status, "white"))
+        table.add_row(
+            c.protocol,
+            local_ep,
+            remote_ep,
+            st_text,
+            str(c.pid) if c.pid is not None else "-",
+            c.process_name,
+        )
+    console.print(table)
+
+
+def render_probe_results(results: list[ProbeResult], console: Console) -> None:
+    """Render DNS, TCP, and HTTP connectivity probe outcomes."""
+    table = Table(title="Connectivity & Latency Probes", box=box.SIMPLE_HEAVY, expand=True)
+    table.add_column("Result", width=8)
+    table.add_column("Type", style="cyan", width=6)
+    table.add_column("Target", style="bold")
+    table.add_column("Resolved IPs", style="dim")
+    table.add_column("Latency", justify="right", width=11)
+    table.add_column("Details")
+
+    for res in results:
+        badge = Text("PASS", style="bold green") if res.ok else Text("FAIL", style="bold red")
+        ips = ", ".join(res.resolved_ips[:3]) if res.resolved_ips else "-"
+        if len(res.resolved_ips) > 3:
+            ips += f" (+{len(res.resolved_ips) - 3})"
+        if res.error:
+            detail = Text(res.error, style="red")
+        elif res.status_code is not None:
+            detail = Text(f"HTTP {res.status_code}", style="green")
+        elif res.kind == "tcp":
+            detail = Text(f"Connected to {res.host}:{res.port}", style="green")
+        else:
+            detail = Text(f"{len(res.resolved_ips)} address(es)", style="green")
+        table.add_row(badge, res.kind.upper(), res.target, ips, f"{res.latency_ms:.2f} ms", detail)
+    console.print(table)
+
+
+def render_env_audit(audit: EnvAudit, console: Console, show_vars: bool = False) -> None:
+    """Render runtime environment summary, PATH integrity checks, and optional env vars."""
+    grid = Table.grid(expand=True, padding=(0, 2))
+    grid.add_column(style="bold cyan", width=18)
+    grid.add_column()
+    grid.add_row("Python", audit.python_executable)
+    grid.add_row("Virtual Env", audit.virtual_env or "-")
+    grid.add_row("Working Dir", audit.cwd)
+    grid.add_row(
+        "PATH Summary",
+        f"{len(audit.path_entries)} entries | "
+        f"Missing/Invalid: {audit.missing_path_count} | "
+        f"Duplicates: {audit.duplicate_path_count}",
+    )
+    grid.add_row(
+        "Variables",
+        f"{len(audit.variables)} shown ({audit.redacted_count} sensitive value(s) redacted)",
+    )
+    console.print(Panel(grid, title="Environment & PATH Audit", border_style="cyan", box=box.ROUNDED))
+
+    path_table = Table(title="PATH Entries", box=box.SIMPLE_HEAVY, expand=True)
+    path_table.add_column("#", justify="right", style="dim", width=4)
+    path_table.add_column("Status", width=14)
+    path_table.add_column("Directory")
+    for entry in audit.path_entries:
+        if not entry.exists:
+            status_txt = Text("MISSING", style="bold red")
+        elif not entry.is_dir:
+            status_txt = Text("NOT A DIR", style="bold yellow")
+        elif entry.duplicate_of is not None:
+            status_txt = Text(f"DUP (#{entry.duplicate_of})", style="yellow")
+        else:
+            status_txt = Text("OK", style="green")
+        path_table.add_row(str(entry.index), status_txt, entry.path)
+    console.print(path_table)
+
+    if show_vars and audit.variables:
+        var_table = Table(title="Environment Variables (Redacted)", box=box.SIMPLE_HEAVY, expand=True)
+        var_table.add_column("Name", style="bold cyan")
+        var_table.add_column("Value")
+        for key, val in audit.variables.items():
+            val_style = "dim italic" if val == "***REDACTED***" else ""
+            var_table.add_row(key, Text(val, style=val_style))
+        console.print(var_table)

@@ -5,7 +5,15 @@ import json
 from rich.console import Console
 
 from syspulse.analyzer import diff_reports
-from syspulse.collectors import collect_io_rates, collect_process_detail, collect_system_report
+from syspulse.collectors import (
+    collect_env_audit,
+    collect_io_rates,
+    collect_network_connections,
+    collect_process_detail,
+    collect_process_tree,
+    collect_system_report,
+)
+from syspulse.models import ProbeResult
 from syspulse.reporter import (
     build_live_dashboard,
     diff_to_markdown,
@@ -13,9 +21,13 @@ from syspulse.reporter import (
     format_rate,
     format_signed_bytes,
     format_uptime,
+    render_connections,
     render_diff,
+    render_env_audit,
     render_io_rates,
+    render_probe_results,
     render_process_detail,
+    render_process_tree,
     render_status,
     report_to_html,
     report_to_json,
@@ -85,3 +97,48 @@ def test_io_process_and_diff_rendering(capsys) -> None:
 
     md_diff = diff_to_markdown(diff)
     assert "# SysPulse Baseline Diff" in md_diff
+
+
+def test_v12_renderers(monkeypatch) -> None:
+    import os
+
+    monkeypatch.setenv("SYSPULSE_SAMPLE_SECRET", "hidden")
+    console = Console(record=True, width=120)
+
+    tree_nodes = collect_process_tree(root=os.getpid(), max_depth=1)
+    render_process_tree(tree_nodes, console)
+
+    conn_report = collect_network_connections(limit=5)
+    render_connections(conn_report, console)
+
+    probes = [
+        ProbeResult(
+            target="127.0.0.1:8000",
+            kind="tcp",
+            host="127.0.0.1",
+            port=8000,
+            ok=True,
+            latency_ms=1.25,
+            resolved_ips=["127.0.0.1"],
+        ),
+        ProbeResult(
+            target="down.invalid:9000",
+            kind="tcp",
+            host="down.invalid",
+            port=9000,
+            ok=False,
+            latency_ms=12.5,
+            error="Connection refused",
+        ),
+    ]
+    render_probe_results(probes, console)
+
+    audit = collect_env_audit(name_filter="SYSPULSE_SAMPLE")
+    render_env_audit(audit, console, show_vars=True)
+
+    rendered = console.export_text()
+    assert "Process Hierarchy" in rendered
+    assert "Active Network Connections" in rendered
+    assert "Connectivity & Latency Probes" in rendered
+    assert "Environment & PATH Audit" in rendered
+    assert "***REDACTED***" in rendered

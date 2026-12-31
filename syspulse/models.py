@@ -256,6 +256,82 @@ class HealthFinding:
 
 
 @dataclass(frozen=True)
+class ProcessTreeNode:
+    """Hierarchical process node for tree visualization."""
+
+    pid: int
+    ppid: int | None
+    name: str
+    status: str
+    cpu_percent: float
+    memory_rss_bytes: int
+    children: list[ProcessTreeNode] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class NetworkConnectionInfo:
+    """Active TCP/UDP socket connection mapped to its owning process."""
+
+    protocol: str
+    local_addr: str
+    local_port: int
+    remote_addr: str
+    remote_port: int | None
+    status: str
+    pid: int | None
+    process_name: str
+
+
+@dataclass(frozen=True)
+class ConnectionReport:
+    """Filtered active network connections and per-state summary counts."""
+
+    total_count: int
+    state_counts: dict[str, int]
+    connections: list[NetworkConnectionInfo]
+
+
+@dataclass(frozen=True)
+class ProbeResult:
+    """Result of a DNS, TCP port, or HTTP(S) connectivity probe."""
+
+    target: str
+    kind: str  # "dns" | "tcp" | "http"
+    host: str
+    port: int | None
+    ok: bool
+    latency_ms: float
+    status_code: int | None = None
+    resolved_ips: list[str] = field(default_factory=list)
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class PathEntryStatus:
+    """Integrity status for a single PATH directory entry."""
+
+    index: int
+    path: str
+    exists: bool
+    is_dir: bool
+    duplicate_of: int | None = None
+
+
+@dataclass(frozen=True)
+class EnvAudit:
+    """Runtime environment, PATH integrity, and redacted variable audit."""
+
+    python_executable: str
+    virtual_env: str | None
+    cwd: str
+    path_entries: list[PathEntryStatus]
+    missing_path_count: int
+    duplicate_path_count: int
+    variables: dict[str, str]
+    redacted_count: int
+
+
+@dataclass(frozen=True)
 class SystemReport:
     """Complete system health and diagnostics report."""
 

@@ -18,27 +18,35 @@ from .analyzer import diff_reports, evaluate_health
 from .collectors import (
     collect_cpu_snapshot,
     collect_disks,
+    collect_env_audit,
     collect_io_rates,
     collect_listening_ports,
     collect_memory_snapshot,
+    collect_network_connections,
     collect_network_interfaces,
     collect_process_detail,
+    collect_process_tree,
     collect_system_report,
     collect_top_processes,
+    probe_targets,
     scan_disk_hogs,
 )
 from .models import HealthThresholds
 from .reporter import (
     build_live_dashboard,
     diff_to_markdown,
+    render_connections,
     render_diff,
     render_disks,
     render_doctor,
+    render_env_audit,
     render_hogs,
     render_io_rates,
     render_network,
     render_ports,
+    render_probe_results,
     render_process_detail,
+    render_process_tree,
     render_processes,
     render_status,
     report_to_html,
@@ -130,6 +138,33 @@ def build_parser() -> argparse.ArgumentParser:
     p_rep.add_argument("--format", choices=("json", "md", "markdown", "html"), default="markdown", help="Output format.")
     p_rep.add_argument("--output", "-o", default=None, help="Write report to file instead of stdout.")
     p_rep.add_argument("--top", type=int, default=15, help="Number of top processes in report.")
+
+    # tree
+    p_tree = subparsers.add_parser("tree", help="Visualize running processes as a parent-child hierarchy tree.")
+    p_tree.add_argument("--root", default=None, help="Optional root PID or process name substring.")
+    p_tree.add_argument("--filter", dest="name_filter", default=None, help="Filter tree branches by process name/PID.")
+    p_tree.add_argument("--depth", type=int, default=None, help="Maximum tree depth to display.")
+    p_tree.add_argument("--json", action="store_true", help="Output JSON.")
+
+    # connections
+    p_conn = subparsers.add_parser("connections", help="Inspect active TCP/UDP network connections and socket states.")
+    p_conn.add_argument("--state", default=None, help="Filter by socket state (e.g. ESTABLISHED, CLOSE_WAIT, LISTEN).")
+    p_conn.add_argument("--port", type=int, default=None, help="Filter by local or remote port number.")
+    p_conn.add_argument("--process", dest="process_filter", default=None, help="Filter by owning process name.")
+    p_conn.add_argument("--limit", type=int, default=100, help="Maximum number of connections to display (default: 100).")
+    p_conn.add_argument("--json", action="store_true", help="Output JSON.")
+
+    # probe
+    p_probe = subparsers.add_parser("probe", help="Probe DNS hostnames, TCP host:port endpoints, or HTTP(S) URLs.")
+    p_probe.add_argument("targets", nargs="+", help="One or more targets (host, host:port, or http(s)://url).")
+    p_probe.add_argument("--timeout", type=float, default=3.0, help="Per-probe timeout in seconds (default: 3.0).")
+    p_probe.add_argument("--json", action="store_true", help="Output JSON.")
+
+    # env
+    p_env = subparsers.add_parser("env", help="Audit PATH integrity and inspect redacted environment variables.")
+    p_env.add_argument("--filter", dest="name_filter", default=None, help="Filter environment variables by substring.")
+    p_env.add_argument("--vars", action="store_true", help="Include the environment variable table in terminal output.")
+    p_env.add_argument("--json", action="store_true", help="Output JSON.")
 
     return parser
 
@@ -315,6 +350,47 @@ def main(argv: Sequence[str] | None = None, console: Console | None = None) -> i
             out.print(f"[green]Report written to[/green] {target.resolve()}")
         else:
             print(content)
+        return 0
+
+    if cmd == "tree":
+        try:
+            nodes = collect_process_tree(root=args.root, name_filter=args.name_filter, max_depth=args.depth)
+        except LookupError as exc:
+            out.print(f"[bold red]Error:[/bold red] {exc}")
+            return 2
+        if args.json:
+            _print_json([asdict(n) for n in nodes])
+        else:
+            render_process_tree(nodes, out)
+        return 0
+
+    if cmd == "connections":
+        conn_report = collect_network_connections(
+            state_filter=args.state,
+            port_filter=args.port,
+            process_filter=args.process_filter,
+            limit=args.limit,
+        )
+        if args.json:
+            _print_json(asdict(conn_report))
+        else:
+            render_connections(conn_report, out)
+        return 0
+
+    if cmd == "probe":
+        results = probe_targets(args.targets, timeout=args.timeout)
+        if args.json:
+            _print_json([asdict(r) for r in results])
+        else:
+            render_probe_results(results, out)
+        return 0 if all(r.ok for r in results) else 1
+
+    if cmd == "env":
+        audit = collect_env_audit(name_filter=args.name_filter)
+        if args.json:
+            _print_json(asdict(audit))
+        else:
+            render_env_audit(audit, out, show_vars=bool(args.vars or args.name_filter))
         return 0
 
     parser.print_help()

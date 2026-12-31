@@ -5,9 +5,14 @@ from __future__ import annotations
 import os
 import platform
 import socket
+import sys
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Sequence
 
 import psutil
 
@@ -15,9 +20,11 @@ from .analyzer import evaluate_health
 from .models import (
     BatterySnapshot,
     ChildProcessSummary,
+    ConnectionReport,
     CpuSnapshot,
     DiskIoRate,
     DiskPartition,
+    EnvAudit,
     HealthThresholds,
     HostInfo,
     IoSnapshot,
@@ -25,9 +32,13 @@ from .models import (
     ListeningPort,
     MemorySnapshot,
     NetIoRate,
+    NetworkConnectionInfo,
     NetworkInterfaceStats,
+    PathEntryStatus,
+    ProbeResult,
     ProcessDetail,
     ProcessInfo,
+    ProcessTreeNode,
     SystemReport,
 )
 
@@ -202,6 +213,18 @@ def collect_top_processes(
     return results[: max(1, limit)]
 
 
+def _lookup_process_name(pid: int | None, cache: dict[int, str]) -> str:
+    """Resolve and cache a process name for a PID."""
+    if pid is None:
+        return "-"
+    if pid not in cache:
+        try:
+            cache[pid] = psutil.Process(pid).name() or "<unknown>"
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            cache[pid] = "<unknown>"
+    return cache[pid]
+
+
 def collect_listening_ports(port_filter: int | None = None) -> list[ListeningPort]:
     """Collect active TCP/UDP listening sockets mapped to owning process names."""
     try:
@@ -237,14 +260,7 @@ def collect_listening_ports(port_filter: int | None = None) -> list[ListeningPor
             continue
         seen.add(dedup_key)
 
-        proc_name = "-"
-        if pid is not None:
-            if pid not in pid_names:
-                try:
-                    pid_names[pid] = psutil.Process(pid).name()
-                except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
-                    pid_names[pid] = "<unknown>"
-            proc_name = pid_names[pid]
+        proc_name = _lookup_process_name(pid, pid_names)
 
         ports.append(
             ListeningPort(
@@ -570,4 +586,383 @@ def collect_system_report(
         network_interfaces=net,
         findings=findings,
         overall_status=overall,
+    )
+
+
+def _filter_tree_node(node: ProcessTreeNode, query: str) -> ProcessTreeNode | None:
+    """Prune tree branches that neither match `query` nor have matching descendants."""
+    filtered_children = [
+        child for c in node.children if (child := _filter_tree_node(c, query)) is not None
+    ]
+    matches = query in node.name.lower() or query == str(node.pid)
+    if matches or filtered_children:
+        return ProcessTreeNode(
+            pid=node.pid,
+            ppid=node.ppid,
+            name=node.name,
+            status=node.status,
+            cpu_percent=node.cpu_percent,
+            memory_rss_bytes=node.memory_rss_bytes,
+            children=filtered_children,
+        )
+    return None
+
+
+def collect_process_tree(
+    root: int | str | None = None,
+    name_filter: str | None = None,
+    max_depth: int | None = None,
+) -> list[ProcessTreeNode]:
+    """Build a hierarchical parent-child tree of running OS processes."""
+    root_pid: int | None = None
+    if root is not None:
+        root_pid = _resolve_process(root).pid
+
+    nodes_raw: dict[int, dict[str, object]] = {}
+    children_map: dict[int, list[int]] = {}
+
+    for proc in psutil.process_iter(["pid", "ppid", "name", "status", "memory_info"]):
+        try:
+            info = proc.info
+            pid = int(info["pid"])
+            ppid_val = info.get("ppid")
+            ppid = int(ppid_val) if ppid_val is not None else None
+            mem_info = info.get("memory_info")
+            rss = int(mem_info.rss) if mem_info is not None else 0
+            nodes_raw[pid] = {
+                "pid": pid,
+                "ppid": ppid,
+                "name": str(info.get("name") or "<unknown>"),
+                "status": str(info.get("status") or "unknown"),
+                "cpu_percent": round(float(proc.cpu_percent(interval=None)), 1),
+                "memory_rss_bytes": rss,
+            }
+            if ppid is not None and ppid != pid:
+                children_map.setdefault(ppid, []).append(pid)
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            continue
+
+    if root_pid is not None:
+        if root_pid not in nodes_raw:
+            raise LookupError(f"Root process PID {root_pid} is no longer accessible.")
+        root_pids = [root_pid]
+    else:
+        root_pids = [
+            pid
+            for pid, data in nodes_raw.items()
+            if data["ppid"] is None or data["ppid"] == 0 or data["ppid"] not in nodes_raw
+        ]
+
+    depth_limit = max(1, max_depth) if max_depth is not None else None
+    visited: set[int] = set()
+
+    def _build(pid: int, depth: int) -> ProcessTreeNode | None:
+        if pid in visited or pid not in nodes_raw:
+            return None
+        visited.add(pid)
+        data = nodes_raw[pid]
+        child_nodes: list[ProcessTreeNode] = []
+        if depth_limit is None or depth < depth_limit:
+            for cpid in children_map.get(pid, []):
+                child_node = _build(cpid, depth + 1)
+                if child_node is not None:
+                    child_nodes.append(child_node)
+            child_nodes.sort(key=lambda n: (-n.memory_rss_bytes, n.name.lower(), n.pid))
+
+        return ProcessTreeNode(
+            pid=int(data["pid"]),
+            ppid=data["ppid"] if isinstance(data["ppid"], int) else None,
+            name=str(data["name"]),
+            status=str(data["status"]),
+            cpu_percent=float(data["cpu_percent"]),
+            memory_rss_bytes=int(data["memory_rss_bytes"]),
+            children=child_nodes,
+        )
+
+    roots: list[ProcessTreeNode] = []
+    for rpid in root_pids:
+        node = _build(rpid, 1)
+        if node is not None:
+            roots.append(node)
+    roots.sort(key=lambda n: (-n.memory_rss_bytes, n.name.lower(), n.pid))
+
+    if name_filter:
+        query = name_filter.strip().lower()
+        if query:
+            roots = [filtered for node in roots if (filtered := _filter_tree_node(node, query)) is not None]
+
+    return roots
+
+
+def collect_network_connections(
+    state_filter: str | None = None,
+    port_filter: int | None = None,
+    process_filter: str | None = None,
+    limit: int = 100,
+) -> ConnectionReport:
+    """Collect active TCP/UDP socket connections with per-state summary counts."""
+    try:
+        raw_conns = psutil.net_connections(kind="inet")
+    except (psutil.AccessDenied, OSError):
+        return ConnectionReport(total_count=0, state_counts={}, connections=[])
+
+    pid_names: dict[int, str] = {}
+    state_q = state_filter.strip().upper() if state_filter else None
+    proc_q = process_filter.strip().lower() if process_filter else None
+
+    matched: list[NetworkConnectionInfo] = []
+    state_counts: dict[str, int] = {}
+
+    for conn in raw_conns:
+        if not conn.laddr:
+            continue
+        is_tcp = conn.type == socket.SOCK_STREAM
+        is_udp = conn.type == socket.SOCK_DGRAM
+        if not (is_tcp or is_udp):
+            continue
+
+        proto = "TCP" if is_tcp else "UDP"
+        local_addr = conn.laddr.ip
+        local_port = int(conn.laddr.port)
+        remote_addr = conn.raddr.ip if conn.raddr else "-"
+        remote_port = int(conn.raddr.port) if conn.raddr else None
+        status = str(conn.status) if is_tcp else ("CONNECTED" if conn.raddr else "BOUND")
+
+        if state_q and status.upper() != state_q:
+            continue
+        if port_filter is not None and local_port != port_filter and remote_port != port_filter:
+            continue
+
+        proc_name = _lookup_process_name(conn.pid, pid_names)
+        if proc_q and proc_q not in proc_name.lower():
+            continue
+
+        state_counts[status] = state_counts.get(status, 0) + 1
+        matched.append(
+            NetworkConnectionInfo(
+                protocol=proto,
+                local_addr=local_addr,
+                local_port=local_port,
+                remote_addr=remote_addr,
+                remote_port=remote_port,
+                status=status,
+                pid=conn.pid,
+                process_name=proc_name,
+            )
+        )
+
+    priority = {"ESTABLISHED": 0, "SYN_SENT": 1, "SYN_RECV": 2, "CLOSE_WAIT": 3, "TIME_WAIT": 4, "LISTEN": 5}
+    matched.sort(key=lambda c: (priority.get(c.status, 9), c.local_port, c.process_name.lower()))
+    sorted_counts = dict(sorted(state_counts.items(), key=lambda kv: (-kv[1], kv[0])))
+
+    return ConnectionReport(
+        total_count=len(matched),
+        state_counts=sorted_counts,
+        connections=matched[: max(1, limit)],
+    )
+
+
+def _resolve_ips(host: str, port: int | None = None) -> list[str]:
+    """Resolve unique IP addresses for a hostname."""
+    infos = socket.getaddrinfo(host, port or 0, type=socket.SOCK_STREAM)
+    seen: list[str] = []
+    for info in infos:
+        ip = str(info[4][0])
+        if ip not in seen:
+            seen.append(ip)
+    return seen
+
+
+def _parse_host_port(target: str) -> tuple[str, int | None]:
+    """Parse 'host:port', '[ipv6]:port', or bare 'host' into (host, port)."""
+    if target.startswith("["):
+        end_bracket = target.find("]")
+        if end_bracket != -1:
+            host = target[1:end_bracket]
+            rest = target[end_bracket + 1 :]
+            if rest.startswith(":") and rest[1:].isdigit():
+                return host, int(rest[1:])
+            return host, None
+    if ":" in target and target.count(":") == 1:
+        host, port_str = target.rsplit(":", 1)
+        if host and port_str.isdigit():
+            return host, int(port_str)
+    return target, None
+
+
+def probe_target(target: str, timeout: float = 3.0) -> ProbeResult:
+    """Probe a DNS hostname, TCP host:port endpoint, or HTTP(S) URL for reachability and latency."""
+    cleaned = target.strip()
+    timeout_s = max(0.2, float(timeout))
+    t0 = time.perf_counter()
+
+    if cleaned.lower().startswith(("http://", "https://")):
+        parsed = urllib.parse.urlparse(cleaned)
+        host = parsed.hostname or ""
+        port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+        resolved: list[str] = []
+        try:
+            if host:
+                resolved = _resolve_ips(host, port)
+        except OSError:
+            resolved = []
+
+        def _do_http(method: str) -> tuple[bool, int | None, str | None]:
+            req = urllib.request.Request(cleaned, method=method, headers={"User-Agent": "SysPulse-Probe/1.2"})
+            try:
+                with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                    code = int(resp.getcode())
+                    return (200 <= code < 400), code, None
+            except urllib.error.HTTPError as exc:
+                if exc.code == 405 and method == "HEAD":
+                    return _do_http("GET")
+                return False, int(exc.code), f"HTTP {exc.code}: {exc.reason}"
+            except (urllib.error.URLError, OSError) as exc:
+                reason = getattr(exc, "reason", exc)
+                return False, None, str(reason)
+
+        ok, status_code, err = _do_http("HEAD")
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return ProbeResult(
+            target=cleaned,
+            kind="http",
+            host=host,
+            port=port,
+            ok=ok,
+            latency_ms=latency_ms,
+            status_code=status_code,
+            resolved_ips=resolved,
+            error=err,
+        )
+
+    host, port = _parse_host_port(cleaned)
+    if port is not None:
+        resolved = []
+        try:
+            resolved = _resolve_ips(host, port)
+            with socket.create_connection((host, port), timeout=timeout_s):
+                pass
+            latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            return ProbeResult(
+                target=cleaned,
+                kind="tcp",
+                host=host,
+                port=port,
+                ok=True,
+                latency_ms=latency_ms,
+                resolved_ips=resolved,
+            )
+        except OSError as exc:
+            latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            return ProbeResult(
+                target=cleaned,
+                kind="tcp",
+                host=host,
+                port=port,
+                ok=False,
+                latency_ms=latency_ms,
+                resolved_ips=resolved,
+                error=str(exc),
+            )
+
+    try:
+        resolved = _resolve_ips(host)
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return ProbeResult(
+            target=cleaned,
+            kind="dns",
+            host=host,
+            port=None,
+            ok=bool(resolved),
+            latency_ms=latency_ms,
+            resolved_ips=resolved,
+            error=None if resolved else "No addresses returned",
+        )
+    except OSError as exc:
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return ProbeResult(
+            target=cleaned,
+            kind="dns",
+            host=host,
+            port=None,
+            ok=False,
+            latency_ms=latency_ms,
+            error=str(exc),
+        )
+
+
+def probe_targets(targets: Sequence[str], timeout: float = 3.0) -> list[ProbeResult]:
+    """Probe multiple DNS, TCP, or HTTP(S) targets sequentially."""
+    return [probe_target(target, timeout=timeout) for target in targets]
+
+
+_SENSITIVE_ENV_TOKENS = (
+    "SECRET",
+    "TOKEN",
+    "PASSWORD",
+    "PASSWD",
+    "API_KEY",
+    "PRIVATE_KEY",
+    "CREDENTIAL",
+    "AUTH",
+    "COOKIE",
+    "SESSION",
+)
+
+
+def collect_env_audit(name_filter: str | None = None) -> EnvAudit:
+    """Audit PATH integrity (missing/duplicate directories) and collect redacted env variables."""
+    raw_path = os.environ.get("PATH", "")
+    seen_norm: dict[str, int] = {}
+    path_entries: list[PathEntryStatus] = []
+    missing_count = 0
+    duplicate_count = 0
+
+    for idx, entry in enumerate((p for p in raw_path.split(os.pathsep) if p), start=1):
+        norm = os.path.normcase(os.path.normpath(entry))
+        dup_of = seen_norm.get(norm)
+        if dup_of is None:
+            seen_norm[norm] = idx
+        else:
+            duplicate_count += 1
+
+        p_obj = Path(entry)
+        exists = p_obj.exists()
+        is_dir = p_obj.is_dir() if exists else False
+        if not exists or not is_dir:
+            missing_count += 1
+
+        path_entries.append(
+            PathEntryStatus(
+                index=idx,
+                path=entry,
+                exists=exists,
+                is_dir=is_dir,
+                duplicate_of=dup_of,
+            )
+        )
+
+    filter_q = name_filter.strip().lower() if name_filter else None
+    variables: dict[str, str] = {}
+    redacted_count = 0
+    for key in sorted(os.environ):
+        if filter_q and filter_q not in key.lower():
+            continue
+        upper_key = key.upper()
+        if any(tok in upper_key for tok in _SENSITIVE_ENV_TOKENS):
+            variables[key] = "***REDACTED***"
+            redacted_count += 1
+        else:
+            variables[key] = os.environ[key]
+
+    venv = os.environ.get("VIRTUAL_ENV") or os.environ.get("CONDA_PREFIX") or None
+    return EnvAudit(
+        python_executable=sys.executable,
+        virtual_env=venv,
+        cwd=os.getcwd(),
+        path_entries=path_entries,
+        missing_path_count=missing_count,
+        duplicate_path_count=duplicate_count,
+        variables=variables,
+        redacted_count=redacted_count,
     )

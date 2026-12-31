@@ -112,3 +112,46 @@ def test_cli_io_inspect_diff_and_html_report(tmp_path: Path, capsys) -> None:
     assert main(["report", "--format", "html", "--top", "3", "--output", str(out_html)], console=console) == 0
     assert out_html.exists()
     assert "<!DOCTYPE html>" in out_html.read_text(encoding="utf-8")
+
+
+def test_cli_tree_connections_probe_and_env(monkeypatch, capsys) -> None:
+    import socket
+
+    assert main(["tree", "--root", str(os.getpid()), "--depth", "1", "--json"]) == 0
+    tree_payload = json.loads(capsys.readouterr().out)
+    assert len(tree_payload) == 1
+    assert tree_payload[0]["pid"] == os.getpid()
+
+    console = Console(record=True, width=120)
+    assert main(["tree", "--root", "99999999"], console=console) == 2
+    capsys.readouterr()
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+
+    tmp_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    tmp_sock.bind(("127.0.0.1", 0))
+    closed_port = tmp_sock.getsockname()[1]
+    tmp_sock.close()
+
+    try:
+        assert main(["connections", "--port", str(port), "--json"]) == 0
+        conn_payload = json.loads(capsys.readouterr().out)
+        assert conn_payload["total_count"] >= 1
+
+        assert main(["probe", f"127.0.0.1:{port}", "--timeout", "1.0", "--json"]) == 0
+        probe_ok = json.loads(capsys.readouterr().out)
+        assert probe_ok[0]["ok"] is True
+
+        assert main(["probe", f"127.0.0.1:{closed_port}", "--timeout", "0.5", "--json"]) == 1
+        probe_fail = json.loads(capsys.readouterr().out)
+        assert probe_fail[0]["ok"] is False
+    finally:
+        srv.close()
+
+    monkeypatch.setenv("SYSPULSE_CLI_API_KEY", "secret-val")
+    assert main(["env", "--filter", "SYSPULSE_CLI", "--json"]) == 0
+    env_payload = json.loads(capsys.readouterr().out)
+    assert env_payload["variables"]["SYSPULSE_CLI_API_KEY"] == "***REDACTED***"

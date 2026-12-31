@@ -8,13 +8,17 @@ import pytest
 from syspulse.collectors import (
     collect_cpu_snapshot,
     collect_disks,
+    collect_env_audit,
     collect_host_info,
     collect_io_rates,
     collect_memory_snapshot,
+    collect_network_connections,
     collect_network_interfaces,
     collect_process_detail,
+    collect_process_tree,
     collect_system_report,
     collect_top_processes,
+    probe_targets,
     scan_disk_hogs,
 )
 
@@ -106,3 +110,98 @@ def test_collect_io_rates_and_process_detail() -> None:
 
     with pytest.raises(LookupError):
         collect_process_detail(99999999)
+
+
+def test_collect_process_tree_and_connections() -> None:
+    import socket
+
+    roots = collect_process_tree(root=os.getpid(), max_depth=1)
+    assert len(roots) == 1
+    assert roots[0].pid == os.getpid()
+    assert roots[0].children == []
+
+    filtered = collect_process_tree(name_filter=str(os.getpid()))
+    assert len(filtered) >= 1
+
+    with pytest.raises(LookupError):
+        collect_process_tree(root=99999999)
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+    cli = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+    try:
+        conn_report = collect_network_connections(port_filter=port)
+        assert conn_report.total_count >= 1
+        assert any(c.local_port == port or c.remote_port == port for c in conn_report.connections)
+        assert sum(conn_report.state_counts.values()) == conn_report.total_count
+    finally:
+        cli.close()
+        srv.close()
+
+
+def test_probe_targets_and_env_audit(tmp_path: Path, monkeypatch) -> None:
+    import http.server
+    import socket
+    import threading
+
+    class _OkHandler(http.server.BaseHTTPRequestHandler):
+        def do_HEAD(self) -> None:
+            self.send_response(200)
+            self.end_headers()
+
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def log_message(self, format: str, *args) -> None:
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _OkHandler)
+    port = server.server_port
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    # Reserve and immediately close an unused port to guarantee connection failure
+    tmp_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    tmp_sock.bind(("127.0.0.1", 0))
+    closed_port = tmp_sock.getsockname()[1]
+    tmp_sock.close()
+
+    try:
+        results = probe_targets(
+            [
+                f"http://127.0.0.1:{port}/health",
+                f"127.0.0.1:{port}",
+                "localhost",
+                f"127.0.0.1:{closed_port}",
+            ],
+            timeout=1.5,
+        )
+        assert len(results) == 4
+        assert results[0].kind == "http" and results[0].ok is True and results[0].status_code == 200
+        assert results[1].kind == "tcp" and results[1].ok is True
+        assert results[2].kind == "dns" and results[2].ok is True and len(results[2].resolved_ips) >= 1
+        assert results[3].kind == "tcp" and results[3].ok is False and results[3].error
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    existing_dir = tmp_path / "bin"
+    existing_dir.mkdir()
+    missing_dir = tmp_path / "missing_bin"
+    monkeypatch.setenv("PATH", os.pathsep.join([str(existing_dir), str(existing_dir), str(missing_dir)]))
+    monkeypatch.setenv("SYSPULSE_TEST_TOKEN", "super-secret-value")
+    monkeypatch.setenv("SYSPULSE_TEST_PUBLIC", "visible-value")
+
+    audit = collect_env_audit(name_filter="SYSPULSE_TEST")
+    assert len(audit.path_entries) == 3
+    assert audit.missing_path_count == 1
+    assert audit.duplicate_path_count == 1
+    assert audit.path_entries[1].duplicate_of == 1
+    assert audit.path_entries[2].exists is False
+    assert audit.variables["SYSPULSE_TEST_TOKEN"] == "***REDACTED***"
+    assert audit.variables["SYSPULSE_TEST_PUBLIC"] == "visible-value"
+    assert audit.redacted_count == 1

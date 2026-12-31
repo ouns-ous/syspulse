@@ -16,6 +16,10 @@
 - **Baseline Snapshot Diff (`diff`)**: Compare two saved SysPulse JSON reports (or compare a saved baseline directly against the live system with `--live`) to track CPU/RAM drift, disk growth, opened/closed ports, process RSS changes, and network traffic deltas.
 - **Health Doctor (`doctor`)**: Evaluate CPU, RAM, swap, disk, network interface errors, zombie process, and per-process RSS thresholds; returns CI/automation-friendly exit codes (`0` = OK, `1` = Warning, `2` = Critical).
 - **Live Terminal Dashboard (`watch`)**: Auto-refreshing multi-pane Rich terminal UI.
+- **Process Tree Explorer (`tree`)**: Visualize parent-child process hierarchies with optional `--root`, `--filter`, and `--depth` controls.
+- **Active Connection Explorer (`connections`)**: Inspect active TCP/UDP sockets across states (`ESTABLISHED`, `CLOSE_WAIT`, `TIME_WAIT`, `LISTEN`) with per-state summaries and process mapping.
+- **Connectivity & Latency Prober (`probe`)**: Probe DNS hostnames, TCP `host:port` sockets, and HTTP(S) endpoints for reachability, status codes, resolved IPs, and latency (with automation exit codes).
+- **Environment & PATH Auditor (`env`)**: Detect missing or duplicate `PATH` entries and inspect environment variables with automatic redaction of sensitive keys.
 - **Report Export (`report`)**: Export complete system snapshots as formatted **JSON**, **Markdown**, or a self-contained dark-mode **HTML** dashboard.
 
 ---
@@ -77,9 +81,21 @@ python main.py watch --interval 1.5
 python main.py report --format markdown -o diagnostic-report.md
 python main.py report --format html -o diagnostic-report.html
 python main.py report --format json -o diagnostic-report.json
+
+# Visualize process parent-child tree
+python main.py tree --filter python --depth 3
+
+# Inspect active TCP/UDP socket states
+python main.py connections --state ESTABLISHED
+
+# Probe DNS, TCP port, and HTTP(S) endpoint reachability
+python main.py probe localhost:8000 https://example.com example.com --timeout 2.0
+
+# Audit PATH integrity and inspect redacted env vars
+python main.py env --vars --filter PYTHON
 ```
 
-All inspection subcommands (`status`, `top`, `ports`, `disk`, `hogs`, `net`, `io`, `inspect`, `diff`, `doctor`) also support `--json` for scripting and automation.
+All inspection subcommands (`status`, `top`, `ports`, `disk`, `hogs`, `net`, `io`, `inspect`, `diff`, `doctor`, `tree`, `connections`, `probe`, `env`) also support `--json` for scripting and automation.
 
 ---
 

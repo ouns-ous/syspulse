@@ -1,14 +1,16 @@
 """SysPulse — system health, process, port, disk, and network diagnostic toolkit."""
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 from .models import (
     BatterySnapshot,
     ChildProcessSummary,
+    ConnectionReport,
     CpuSnapshot,
     DiskDelta,
     DiskIoRate,
     DiskPartition,
+    EnvAudit,
     HealthFinding,
     HealthThresholds,
     HostInfo,
@@ -18,10 +20,14 @@ from .models import (
     MemorySnapshot,
     NetDelta,
     NetIoRate,
+    NetworkConnectionInfo,
     NetworkInterfaceStats,
+    PathEntryStatus,
+    ProbeResult,
     ProcessDelta,
     ProcessDetail,
     ProcessInfo,
+    ProcessTreeNode,
     ReportDiff,
     SystemReport,
 )
@@ -30,10 +36,12 @@ __all__ = [
     "__version__",
     "BatterySnapshot",
     "ChildProcessSummary",
+    "ConnectionReport",
     "CpuSnapshot",
     "DiskDelta",
     "DiskIoRate",
     "DiskPartition",
+    "EnvAudit",
     "HealthFinding",
     "HealthThresholds",
     "HostInfo",
@@ -43,10 +51,14 @@ __all__ = [
     "MemorySnapshot",
     "NetDelta",
     "NetIoRate",
+    "NetworkConnectionInfo",
     "NetworkInterfaceStats",
+    "PathEntryStatus",
+    "ProbeResult",
     "ProcessDelta",
     "ProcessDetail",
     "ProcessInfo",
+    "ProcessTreeNode",
     "ReportDiff",
     "SystemReport",
 ]
